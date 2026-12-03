@@ -1,0 +1,56 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+
+# Virtual environments & local secrets
+.env
+.venv
+venv/
+.gembassy/
+
+# Testing and Coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# MyPy / Ruff / Linters
+.mypy_cache/
+.ruff_cache/
+
+# OS Specific
+.DS_Store
+Thumbs.db
+
+# Local databases & caches
+*.sqlite
+*.sqlite3
+*.db
+.cache/
+
+# Local LLM weights
+models/
+*.gguf
+*.litertlm
+*.bin
+*.safetensors
+
+# Exported run logs and temporary files
+*.log
+*run_log*.json
+test_output.txt
+scratch/
+
+# Media binaries
+*.mp4
+*.mp4.zip
+*.mov
+*.wav
