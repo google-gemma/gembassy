@@ -137,6 +137,11 @@ class OllamaRunner(BaseLLMRunner):
     backend_name = "ollama"
     is_simulated = False
 
+    def __init__(self, config: LLMConfig) -> None:
+        super().__init__(config)
+        self._think_lock = threading.Lock()
+        self._think_unsupported: set[tuple[str, str]] = set()
+
     async def generate_async(
         self,
         prompt: str,
@@ -172,41 +177,72 @@ class OllamaRunner(BaseLLMRunner):
         if cfg.repetition_penalty and cfg.repetition_penalty != 1.0:
             options["repeat_penalty"] = cfg.repetition_penalty
 
-        payload = {
+        think_key = (host, cfg.model_name)
+        with self._think_lock:
+            send_think = think_key not in self._think_unsupported
+
+        payload: Dict[str, Any] = {
             "model": cfg.model_name,
             "messages": messages,
             "stream": False,
             "options": options,
         }
-        req = urllib.request.Request(
-            url,
-            data=json.dumps(payload).encode("utf-8"),
-            method="POST",
-            headers={"Content-Type": "application/json"},
-        )
+        if send_think:
+            # Match LiteRTRunner (ThinkingConfig enable_thinking=False) so thinking tokens do
+            # not exhaust the short 60-token council budget on Gemma 4.
+            payload["think"] = False
+
         ssl_ctx = create_verified_ssl_context() if url.startswith("https://") else None
 
-        started = time.perf_counter()
+        def _send(body: Dict[str, Any]) -> tuple[Dict[str, Any], float]:
+            req = urllib.request.Request(
+                url,
+                data=json.dumps(body).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            t0 = time.perf_counter()
+            with _open_request(
+                req, ssl_ctx=ssl_ctx, timeout=cfg.timeout_sec, force_direct=True
+            ) as resp:
+                return json.loads(resp.read().decode("utf-8")), time.perf_counter() - t0
+
         try:
-            with _open_request(req, ssl_ctx=ssl_ctx, timeout=cfg.timeout_sec, force_direct=True) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
+            data, wall_time = _send(payload)
         except urllib.error.HTTPError as exc:
             detail = _read_http_error_detail(exc)
-            if exc.code == 404:
+            if exc.code == 400 and "think" in payload:
+                retry_payload = dict(payload)
+                retry_payload.pop("think", None)
+                try:
+                    data, wall_time = _send(retry_payload)
+                except urllib.error.HTTPError as retry_exc:
+                    retry_detail = _read_http_error_detail(retry_exc)
+                    raise BackendUnavailableError(
+                        f"Ollama HTTP {retry_exc.code} at {url}: "
+                        f"{retry_detail or retry_exc.reason}"
+                    ) from retry_exc
+                except urllib.error.URLError as retry_url_exc:
+                    raise BackendUnavailableError(
+                        f"Could not connect to Ollama at {host} ({retry_url_exc.reason}). "
+                        f"Start Ollama (`ollama serve`) and run `ollama pull {DEFAULT_OLLAMA_MODEL}`."
+                    ) from retry_url_exc
+                with self._think_lock:
+                    self._think_unsupported.add(think_key)
+            else:
+                if exc.code == 404:
+                    raise BackendUnavailableError(
+                        f"Ollama model '{cfg.model_name}' is not pulled yet ({detail}). "
+                        f"Run: ollama pull {cfg.model_name}"
+                    ) from exc
                 raise BackendUnavailableError(
-                    f"Ollama model '{cfg.model_name}' is not pulled yet ({detail}). "
-                    f"Run: ollama pull {cfg.model_name}"
+                    f"Ollama HTTP {exc.code} at {url}: {detail or exc.reason}"
                 ) from exc
-            raise BackendUnavailableError(
-                f"Ollama HTTP {exc.code} at {url}: {detail or exc.reason}"
-            ) from exc
         except urllib.error.URLError as exc:
             raise BackendUnavailableError(
                 f"Could not connect to Ollama at {host} ({exc.reason}). "
                 f"Start Ollama (`ollama serve`) and run `ollama pull {DEFAULT_OLLAMA_MODEL}`."
             ) from exc
-
-        wall_time = time.perf_counter() - started
         content = str(data.get("message", {}).get("content", ""))
         prompt_tokens = int(data.get("prompt_eval_count") or len(prompt.split()))
         completion_tokens = int(data.get("eval_count") or len(content.split()))
